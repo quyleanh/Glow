@@ -54,9 +54,18 @@ jobs:
       - name: Install cyan (pyzule-rw)
         run: |
           set -euo pipefail
+
           pipx install --force https://github.com/asdfzxcvbn/pyzule-rw/archive/main.zip
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          "$HOME/.local/bin/cyan" --help > /dev/null
+
+          # Determine the actual pipx executable directory
+          pipx_bin_dir="$(pipx environment --value PIPX_BIN_DIR)"
+
+          echo "$pipx_bin_dir" >> "$GITHUB_PATH"
+
+          # Verify cyan using its actual installation path
+          "$pipx_bin_dir/cyan" --help > /dev/null
+
+          echo "cyan installed successfully"
 
       - name: Download and validate IPA
         env:
