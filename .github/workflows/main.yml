@@ -8,13 +8,11 @@ on:
         default: ""
         required: true
         type: string
-
       display_name:
         description: "App Name (Optional)"
         default: "Facebook"
         required: true
         type: string
-
       bundle_id:
         description: "BundleID (Optional)"
         default: "com.facebook.Facebook"
@@ -27,7 +25,7 @@ concurrency:
 
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     permissions:
       contents: write
 
@@ -40,53 +38,49 @@ jobs:
         with:
           exclude_inputs: display_name,bundle_id
 
-      # -------------------------
-      # Cache Homebrew
-      # -------------------------
       - name: Cache Homebrew
         uses: actions/cache@v5
         with:
           path: |
             ~/Library/Caches/Homebrew
-            /opt/homebrew/Cellar
-          key: brew-${{ runner.os }}-${{ hashFiles('.github/workflows/*.yml') }}
+            /usr/local/Cellar
+          key: brew-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/workflows/*.yml') }}
           restore-keys: |
-            brew-${{ runner.os }}-
-      
-      # -------------------------
-      # Cache pipx
-      # -------------------------
+            brew-${{ runner.os }}-${{ runner.arch }}-
+
       - name: Cache pipx
         uses: actions/cache@v5
         with:
           path: |
             ~/.local/pipx
             ~/.cache/pip
-          key: pipx-${{ runner.os }}-${{ hashFiles('**/requirements.txt') }}
+          key: pipx-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/requirements.txt') }}
           restore-keys: |
-            pipx-${{ runner.os }}-
+            pipx-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Download and validate IPA
+        env:
+          IPA_URL: ${{ inputs.ipa_url }}
         run: |
-          wget "${{ inputs.ipa_url }}" --no-verbose -O facebook.ipa
-
+          wget "$IPA_URL" --no-verbose -O facebook.ipa
           file_type=$(file --mime-type -b facebook.ipa)
-
           if [[ "$file_type" != "application/x-ios-app" && "$file_type" != "application/zip" ]]; then
             echo "::error::Invalid IPA file type detected: $file_type"
             exit 1
           fi
+          unzip -tq facebook.ipa >/dev/null
 
       - name: Extract Facebook version from IPA
         run: |
           unzip -q facebook.ipa -d fb_tmp
-          PLIST_PATH=$(find fb_tmp/Payload/*.app -name "Info.plist" -maxdepth 1 | head -1)
-
+          PLIST_PATH=$(find fb_tmp/Payload -maxdepth 2 -name Info.plist -type f | head -1)
+          if [[ -z "$PLIST_PATH" ]]; then
+            echo "::error::App Info.plist not found"
+            exit 1
+          fi
           FB_VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$PLIST_PATH")
-
-          echo "FB_VERSION=$FB_VERSION" >> $GITHUB_ENV
+          echo "FB_VERSION=$FB_VERSION" >> "$GITHUB_ENV"
           echo "Detected Facebook version: $FB_VERSION"
-
           rm -rf fb_tmp
 
       - name: Install dependencies
@@ -94,16 +88,14 @@ jobs:
           if ! brew list make >/dev/null 2>&1; then
             brew install make
           fi
-      
           if ! brew list ldid >/dev/null 2>&1; then
             brew install ldid
           fi
-      
           brew link --overwrite make || true
           brew link --overwrite ldid || true
 
       - name: Set GNU make in PATH
-        run: echo "$(brew --prefix make)/libexec/gnubin" >> $GITHUB_PATH
+        run: echo "$(brew --prefix make)/libexec/gnubin" >> "$GITHUB_PATH"
 
       - name: Install cyan (pyzule)
         run: |
@@ -114,59 +106,64 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           api_url="https://api.github.com/repos/dayanch96/Glow/releases/latest"
-
-          curl -s -H "Authorization: Bearer $GITHUB_TOKEN" "$api_url" > /dev/null
-
-          response=$(curl -s -H "Authorization: Bearer $GITHUB_TOKEN" "$api_url")
-
+          response=$(curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" "$api_url")
           tag_name=$(echo "$response" | jq -r '.tag_name')
           deb_url=$(echo "$response" | jq -r '.assets[0].browser_download_url')
-
-          if [[ "$deb_url" == "null" || -z "$deb_url" ]]; then
-            echo "::error::Failed to fetch Glow asset URL"
+          if [[ "$tag_name" == "null" || -z "$tag_name" || "$deb_url" == "null" || -z "$deb_url" ]]; then
+            echo "::error::Failed to fetch Glow release information"
             exit 1
           fi
-
-          echo "GLOW_TAG=$tag_name" >> $GITHUB_ENV
-
+          echo "GLOW_TAG=$tag_name" >> "$GITHUB_ENV"
           echo "Downloading Glow: $deb_url"
           wget "$deb_url" --no-verbose -O glow_fb.deb
 
       - name: Generate output filename
         run: |
           OUTPUT_NAME="Facebook_v${{ env.FB_VERSION }}_Glow_${{ env.GLOW_TAG }}"
-          echo "OUTPUT_NAME=$OUTPUT_NAME" >> $GITHUB_ENV
+          echo "OUTPUT_NAME=$OUTPUT_NAME" >> "$GITHUB_ENV"
 
       - name: Inject tweaks into IPA
+        env:
+          DISPLAY_NAME: ${{ inputs.display_name }}
+          BUNDLE_ID: ${{ inputs.bundle_id }}
         run: |
           cyan -i facebook.ipa \
                -o "${{ env.OUTPUT_NAME }}.ipa" \
                -uwef glow_fb.deb \
-               -n "${{ inputs.display_name }}" \
-               -b "${{ inputs.bundle_id }}" \
+               -n "$DISPLAY_NAME" \
+               -b "$BUNDLE_ID" \
                -s
 
-      - name: Strip embedded Swift dylibs
+      - name: Strip embedded Swift dylibs and repackage IPA
+        env:
+          OUTPUT_NAME: ${{ env.OUTPUT_NAME }}
         run: |
-          unzip -q "${{ env.OUTPUT_NAME }}.ipa" -d tmp_payload
+          set -euo pipefail
+          IPA_FILE="${OUTPUT_NAME}.ipa"
+          mkdir -p tmp_payload
+          unzip -q "$IPA_FILE" -d tmp_payload
 
-          find tmp_payload/Payload/*.app/ -name "libswift*.dylib" -print -delete
+          # Remove only Swift runtime dylibs inside app bundles.
+          find tmp_payload/Payload -type f -name 'libswift*.dylib' -print -delete
 
-          cd tmp_payload
-          zip -qr "../${{ env.OUTPUT_NAME }}.ipa" Payload
-          cd ..
-
+          # Create a fresh ZIP, retaining all other IPA contents such as SwiftSupport.
+          # This avoids leaving deleted dylibs in the existing archive.
+          (
+            cd tmp_payload
+            zip -qry ../repacked.ipa .
+          )
+          unzip -tq repacked.ipa >/dev/null
+          mv -f repacked.ipa "$IPA_FILE"
           rm -rf tmp_payload
 
       - name: Create or update GitHub Release (idempotent)
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OUTPUT_NAME: ${{ env.OUTPUT_NAME }}
         run: |
-          TAG="${{ env.OUTPUT_NAME }}"
-          FILE="${{ env.OUTPUT_NAME }}.ipa"
-
+          TAG="$OUTPUT_NAME"
+          FILE="${OUTPUT_NAME}.ipa"
           echo "Processing release: $TAG"
-
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "Release exists. Uploading asset (overwrite)..."
             gh release upload "$TAG" "$FILE" --clobber
