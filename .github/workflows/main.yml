@@ -25,9 +25,12 @@ concurrency:
 
 jobs:
   build:
-    runs-on: macos-15-intel
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
+    defaults:
+      run:
+        shell: bash
 
     steps:
       - name: Checkout repository
@@ -38,84 +41,77 @@ jobs:
         with:
           exclude_inputs: display_name,bundle_id
 
-      - name: Cache Homebrew
-        uses: actions/cache@v5
-        with:
-          path: |
-            ~/Library/Caches/Homebrew
-            /usr/local/Cellar
-          key: brew-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/workflows/*.yml') }}
-          restore-keys: |
-            brew-${{ runner.os }}-${{ runner.arch }}-
+      - name: Install Linux dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            binutils tar zip unzip wget curl jq file python3 python3-venv pipx
+          python3 --version
+          ar --version | head -1
+          tar --version | head -1
 
-      - name: Cache pipx
-        uses: actions/cache@v5
-        with:
-          path: |
-            ~/.local/pipx
-            ~/.cache/pip
-          key: pipx-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/requirements.txt') }}
-          restore-keys: |
-            pipx-${{ runner.os }}-${{ runner.arch }}-
+      - name: Install cyan (pyzule-rw)
+        run: |
+          set -euo pipefail
+          pipx install --force https://github.com/asdfzxcvbn/pyzule-rw/archive/main.zip
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/cyan" --help > /dev/null
 
       - name: Download and validate IPA
         env:
           IPA_URL: ${{ inputs.ipa_url }}
         run: |
-          wget "$IPA_URL" --no-verbose -O facebook.ipa
-          file_type=$(file --mime-type -b facebook.ipa)
-          if [[ "$file_type" != "application/x-ios-app" && "$file_type" != "application/zip" ]]; then
-            echo "::error::Invalid IPA file type detected: $file_type"
-            exit 1
-          fi
-          unzip -tq facebook.ipa >/dev/null
+          set -euo pipefail
+          wget --no-verbose --tries=3 --timeout=60 "$IPA_URL" -O facebook.ipa
+          test -s facebook.ipa
+          file facebook.ipa
+          unzip -tq facebook.ipa > /dev/null
+          python3 - <<'PY'
+          import zipfile
+          with zipfile.ZipFile('facebook.ipa') as archive:
+              apps = {name.split('/')[1] for name in archive.namelist()
+                      if name.startswith('Payload/') and len(name.split('/')) > 1
+                      and name.split('/')[1].endswith('.app')}
+              if len(apps) != 1:
+                  raise SystemExit(f'Expected one app under Payload/, found {len(apps)}')
+          PY
 
       - name: Extract Facebook version from IPA
         run: |
-          unzip -q facebook.ipa -d fb_tmp
-          PLIST_PATH=$(find fb_tmp/Payload -maxdepth 2 -name Info.plist -type f | head -1)
-          if [[ -z "$PLIST_PATH" ]]; then
-            echo "::error::App Info.plist not found"
-            exit 1
-          fi
-          FB_VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$PLIST_PATH")
+          set -euo pipefail
+          FB_VERSION=$(python3 - <<'PY'
+          import plistlib
+          import zipfile
+          with zipfile.ZipFile('facebook.ipa') as archive:
+              paths = [name for name in archive.namelist()
+                       if name.startswith('Payload/') and name.count('/') == 2
+                       and name.endswith('.app/Info.plist')]
+              if len(paths) != 1:
+                  raise SystemExit(f'Expected one main Info.plist, found {len(paths)}')
+              info = plistlib.loads(archive.read(paths[0]))
+              print(info['CFBundleShortVersionString'])
+          PY
+          )
           echo "FB_VERSION=$FB_VERSION" >> "$GITHUB_ENV"
           echo "Detected Facebook version: $FB_VERSION"
-          rm -rf fb_tmp
-
-      - name: Install dependencies
-        run: |
-          if ! brew list make >/dev/null 2>&1; then
-            brew install make
-          fi
-          if ! brew list ldid >/dev/null 2>&1; then
-            brew install ldid
-          fi
-          brew link --overwrite make || true
-          brew link --overwrite ldid || true
-
-      - name: Set GNU make in PATH
-        run: echo "$(brew --prefix make)/libexec/gnubin" >> "$GITHUB_PATH"
-
-      - name: Install cyan (pyzule)
-        run: |
-          pipx install --force https://github.com/asdfzxcvbn/pyzule-rw/archive/main.zip
 
       - name: Download Glow tweak
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          api_url="https://api.github.com/repos/dayanch96/Glow/releases/latest"
-          response=$(curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" "$api_url")
-          tag_name=$(echo "$response" | jq -r '.tag_name')
-          deb_url=$(echo "$response" | jq -r '.assets[0].browser_download_url')
-          if [[ "$tag_name" == "null" || -z "$tag_name" || "$deb_url" == "null" || -z "$deb_url" ]]; then
-            echo "::error::Failed to fetch Glow release information"
-            exit 1
-          fi
+          set -euo pipefail
+          response=$(curl -fsSL --retry 3 \
+            -H "Authorization: Bearer $GITHUB_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/dayanch96/Glow/releases/latest")
+          tag_name=$(jq -er '.tag_name' <<< "$response")
+          deb_url=$(jq -er '[.assets[] | select(.name | endswith(".deb"))][0].browser_download_url' <<< "$response")
           echo "GLOW_TAG=$tag_name" >> "$GITHUB_ENV"
           echo "Downloading Glow: $deb_url"
-          wget "$deb_url" --no-verbose -O glow_fb.deb
+          curl -fL --retry 3 "$deb_url" -o glow_fb.deb
+          test -s glow_fb.deb
+          ar t glow_fb.deb > /dev/null
 
       - name: Generate output filename
         run: |
@@ -126,13 +122,17 @@ jobs:
         env:
           DISPLAY_NAME: ${{ inputs.display_name }}
           BUNDLE_ID: ${{ inputs.bundle_id }}
+          OUTPUT_NAME: ${{ env.OUTPUT_NAME }}
         run: |
+          set -euo pipefail
           cyan -i facebook.ipa \
-               -o "${{ env.OUTPUT_NAME }}.ipa" \
+               -o "${OUTPUT_NAME}.ipa" \
                -uwef glow_fb.deb \
                -n "$DISPLAY_NAME" \
                -b "$BUNDLE_ID" \
                -s
+          test -s "${OUTPUT_NAME}.ipa"
+          unzip -tq "${OUTPUT_NAME}.ipa" > /dev/null
 
       - name: Strip embedded Swift dylibs and repackage IPA
         env:
@@ -142,33 +142,44 @@ jobs:
           IPA_FILE="${OUTPUT_NAME}.ipa"
           mkdir -p tmp_payload
           unzip -q "$IPA_FILE" -d tmp_payload
+          test -d tmp_payload/Payload
 
-          # Remove only Swift runtime dylibs inside app bundles.
+          # Preserve all top-level IPA contents, not just Payload.
+          # Remove Swift runtime libraries inside app bundles only.
           find tmp_payload/Payload -type f -name 'libswift*.dylib' -print -delete
 
-          # Create a fresh ZIP, retaining all other IPA contents such as SwiftSupport.
-          # This avoids leaving deleted dylibs in the existing archive.
+          # New archive: do not update the old ZIP, which can retain deleted entries.
           (
             cd tmp_payload
             zip -qry ../repacked.ipa .
           )
-          unzip -tq repacked.ipa >/dev/null
+          unzip -tq repacked.ipa > /dev/null
+          python3 - <<'PY'
+          import zipfile
+          with zipfile.ZipFile('repacked.ipa') as archive:
+              names = archive.namelist()
+              if not any(n.startswith('Payload/') and n.endswith('.app/Info.plist') for n in names):
+                  raise SystemExit('Repacked IPA is missing the app Info.plist')
+              leftovers = [n for n in names if n.startswith('Payload/') and n.rsplit('/', 1)[-1].startswith('libswift') and n.endswith('.dylib')]
+              if leftovers:
+                  raise SystemExit(f'Swift dylibs remain: {leftovers}')
+          PY
           mv -f repacked.ipa "$IPA_FILE"
           rm -rf tmp_payload
+          ls -lh "$IPA_FILE"
 
       - name: Create or update GitHub Release (idempotent)
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           OUTPUT_NAME: ${{ env.OUTPUT_NAME }}
         run: |
+          set -euo pipefail
           TAG="$OUTPUT_NAME"
           FILE="${OUTPUT_NAME}.ipa"
           echo "Processing release: $TAG"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Release exists. Uploading asset (overwrite)..."
+          if gh release view "$TAG" > /dev/null 2>&1; then
             gh release upload "$TAG" "$FILE" --clobber
           else
-            echo "Creating new release..."
             gh release create "$TAG" "$FILE" \
               --title "$TAG" \
               --notes "Auto-generated release"
